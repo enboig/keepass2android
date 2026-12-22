@@ -34,6 +34,7 @@
 	<string name="icon_info">&#xf05a;</string>
 
   <string name="app_name_debug">KP2ADbg</string>
+  <string name="app_name_syncfix">KP2A SyncFix</string>
   <string name="library_name"></string>
   <string name="QuickUnlockKeyFromDatabase_key">QuickUnlockKeyFromDatabase_key</string>
     <string name="default_file_path">/keepass/keepass.kdbx</string>

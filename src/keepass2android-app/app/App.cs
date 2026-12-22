@@ -97,8 +97,8 @@ namespace keepass2android
     public const string AppName = "@string/app_name_debug";
     public const int AppNameResource = Resource.String.app_name_debug;
 #else
-		public const string AppName = "@string/app_name";
-        public const int AppNameResource = Resource.String.app_name;
+		public const string AppName = "@string/app_name_syncfix";
+        public const int AppNameResource = Resource.String.app_name_syncfix;
 #endif
 
 
@@ -108,9 +108,9 @@ namespace keepass2android
     public const string Searchable = "@xml/searchable_debug";
     public const int LauncherIcon = Resource.Mipmap.ic_launcher_debug;
 #else
-		public const string PackagePart = "keepass2android";
+		public const string PackagePart = "keepass2android_syncfix";
 		public const string Searchable = "@xml/searchable";
-		public const int LauncherIcon = Resource.Mipmap.ic_launcher_online;
+		public const int LauncherIcon = Resource.Mipmap.ic_launcher_debug;
 #endif
 
     public const int NotificationLockedIcon = Resource.Drawable.ic_notify_loaded;
