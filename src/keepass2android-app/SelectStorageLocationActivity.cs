@@ -14,9 +14,13 @@
 //   along with Keepass2Android.  If not, see <http://www.gnu.org/licenses/>.
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using Android.App;
 using Android.Content;
 using Android.OS;
+using Android.Preferences;
+using Android.Provider;
 using Android.Widget;
 using Google.Android.Material.Dialog;
 using KeePassLib.Serialization;
@@ -33,6 +37,13 @@ namespace keepass2android
     private ActivityDesign _design;
 
     private const string BundleKeySelectedIoc = "BundleKeySelectedIoc";
+    //file to be returned after the user was asked for access to the containing folder
+    private const string StateKeyFolderAccessIoc = "FolderAccessIoc";
+    private const string StateKeyFolderPickerActive = "FolderPickerActive";
+    private const string PrefKeyFolderAccessDeclinedUris = "folder_access_declined_uris";
+    private const string ExternalStorageAuthority = "com.android.externalstorage.documents";
+
+    private const int RequestCodeSelectContainingFolder = 33717;
 
 
     public const string ExtraKeyWritableRequirements = "EXTRA_KEY_WRITABLE_REQUIREMENTS";
@@ -78,6 +89,11 @@ namespace keepass2android
       if (!isRecreated)
       {
         StartFileStorageSelection(RequestCodeFileStorageSelectionForPrimarySelect, allowThirdPartyGet, allowThirdPartySend);
+      }
+      else if (State.ContainsKey(StateKeyFolderAccessIoc) && !State.GetBoolean(StateKeyFolderPickerActive))
+      {
+        //the dialog was closed when the activity was destroyed
+        ShowFolderAccessDialog(IOConnectionInfo.UnserializeFromString(State.GetString(StateKeyFolderAccessIoc)));
       }
 
 
@@ -164,6 +180,105 @@ namespace keepass2android
 
     protected override void ReturnOk(IOConnectionInfo ioc)
     {
+      if (ShouldAskForFolderAccess(ioc))
+        ShowFolderAccessDialog(ioc);
+      else
+        FinishWithResult(ioc);
+    }
+
+    /// <summary>
+    /// Android revokes the permission for a document when another app (e.g. a sync tool) replaces the file.
+    /// Permissions for the containing folder survive this, see TreeDocumentAccess.
+    /// </summary>
+    private bool ShouldAskForFolderAccess(IOConnectionInfo ioc)
+    {
+      if (!ioc.Path.StartsWith("content://"))
+        return false;
+
+      var uri = Android.Net.Uri.Parse(ioc.Path);
+      //other providers don't necessarily have document ids which are based on the path
+      if (uri.Authority != ExternalStorageAuthority)
+        return false;
+      if (TreeDocumentAccess.IsTreeUri(uri) || TreeDocumentAccess.HasCoveringTreePermission(ContentResolver, uri))
+        return false;
+
+      return !GetFolderAccessDeclinedUris().Contains(ioc.Path);
+    }
+
+    private ICollection<string> GetFolderAccessDeclinedUris()
+    {
+      return PreferenceManager.GetDefaultSharedPreferences(this)
+        .GetStringSet(PrefKeyFolderAccessDeclinedUris, null) ?? new List<string>();
+    }
+
+    private void ShowFolderAccessDialog(IOConnectionInfo ioc)
+    {
+      State.PutString(StateKeyFolderAccessIoc, IOConnectionInfo.SerializeToString(ioc));
+
+      new MaterialAlertDialogBuilder(this)
+        .SetTitle(Resource.String.DocumentTreeAccess_title)
+        .SetMessage(Resource.String.DocumentTreeAccess_message)
+        .SetCancelable(false)
+        .SetPositiveButton(Resource.String.DocumentTreeAccess_grant, (sender, args) => StartFolderPicker(ioc))
+        .SetNegativeButton(Resource.String.DocumentTreeAccess_not_now, (sender, args) =>
+        {
+          //create a new collection: the one returned by GetStringSet must not be modified
+          var declinedUris = GetFolderAccessDeclinedUris().Append(ioc.Path).ToList();
+          PreferenceManager.GetDefaultSharedPreferences(this).Edit()
+            .PutStringSet(PrefKeyFolderAccessDeclinedUris, declinedUris)
+            .Apply();
+          FinishWithResult(ioc);
+        })
+        .Show();
+    }
+
+    private void StartFolderPicker(IOConnectionInfo ioc)
+    {
+      Intent intent = new Intent(Intent.ActionOpenDocumentTree);
+      //let the picker start in the folder containing the file
+      if ((int)Build.VERSION.SdkInt >= 26)
+        intent.PutExtra(DocumentsContract.ExtraInitialUri, Android.Net.Uri.Parse(ioc.Path));
+
+      try
+      {
+        State.PutBoolean(StateKeyFolderPickerActive, true);
+        StartActivityForResult(intent, RequestCodeSelectContainingFolder);
+      }
+      catch (ActivityNotFoundException e)
+      {
+        Kp2aLog.LogUnexpectedError(e);
+        FinishWithResult(ioc);
+      }
+    }
+
+    private void OnFolderPickerResult(Result resultCode, Intent data)
+    {
+      var ioc = IOConnectionInfo.UnserializeFromString(State.GetString(StateKeyFolderAccessIoc));
+      var folderUri = data?.Data;
+
+      if (resultCode == Result.Ok && folderUri != null)
+      {
+        bool wasPersistedBefore = ContentResolver.PersistedUriPermissions.Any(p => folderUri.Equals(p.Uri));
+
+        if (IoUtil.TryTakePersistablePermissions(ContentResolver, folderUri)
+            && !TreeDocumentAccess.HasCoveringTreePermission(ContentResolver, Android.Net.Uri.Parse(ioc.Path)))
+        {
+          //don't keep access to a folder we don't need, unless it was already granted for another file
+          if (!wasPersistedBefore)
+          {
+            ContentResolver.ReleasePersistableUriPermission(folderUri,
+              ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantWriteUriPermission);
+          }
+          Toast.MakeText(this, Resource.String.DocumentTreeAccess_wrong_folder, ToastLength.Long).Show();
+        }
+      }
+
+      //the file itself was selected successfully, so return it even if folder access was not granted
+      FinishWithResult(ioc);
+    }
+
+    private void FinishWithResult(IOConnectionInfo ioc)
+    {
       Intent intent = new Intent();
       Util.PutIoConnectionToIntent(ioc, intent);
       SetResult(Result.Ok, intent);
@@ -228,6 +343,11 @@ namespace keepass2android
     protected override void OnActivityResult(int requestCode, Result resultCode, Intent data)
     {
       Kp2aLog.Log("onAR");
+      if (requestCode == RequestCodeSelectContainingFolder)
+      {
+        OnFolderPickerResult(resultCode, data);
+        return;
+      }
       base.OnActivityResult(requestCode, resultCode, data);
     }
 

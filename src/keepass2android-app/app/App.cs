@@ -1040,7 +1040,7 @@ namespace keepass2android
           _fileStorages = new List<IFileStorage>
                         {
 
-                            new AndroidContentStorage(LocaleManager.LocalizedAppContext),
+                            new AndroidContentStorage(LocaleManager.LocalizedAppContext, () => GetResourceString(UiStringKey.DocumentAccessRevoked)),
 #if !EXCLUDE_JAVAFILESTORAGE
 #if !NoNet
 							DropboxFileStorage.IsConfigured ? new DropboxFileStorage(LocaleManager.LocalizedAppContext, this) : null,
