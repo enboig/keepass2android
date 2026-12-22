@@ -1,0 +1,179 @@
+name: Build SyncFix apk for Obtainium
+
+# Builds a version which can be installed next to the official app and publishes it as a release of this repository.
+on:
+  push:
+    branches: [obtainium]
+  workflow_dispatch:
+
+concurrency: obtainium
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: true
+
+    - name: Set version
+      shell: bash
+      run: |
+        manifest=src/keepass2android-app/Manifests/AndroidManifest_net.xml
+        code=$(sed -nE 's/.*android:versionCode="([0-9]+)".*/\1/p' $manifest)
+        name=$(sed -nE 's/.*android:versionName="([^"]+)".*/\1/p' $manifest)
+        new_code=$((code * 1000 + GITHUB_RUN_NUMBER))
+        new_name="$name-syncfix.$GITHUB_RUN_NUMBER"
+        sed -i -E "s/(android:versionCode=\")[0-9]+/\1$new_code/; s/(android:versionName=\")[^\"]+/\1$new_name/" $manifest
+        grep -E 'android:version|package=' $manifest
+        echo "VERSION=$new_name" >> $GITHUB_ENV
+
+    - name: Extract key store
+      env: 
+        KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        KeyStore: "${{ github.workspace }}/kp2a.keystore"
+        
+      shell: bash
+      run: |
+        echo $KeyStore
+        echo $KEYSTORE_BASE64 | base64 --decode > $KeyStore
+
+        
+
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@v3
+
+    - name: Cache NuGet packages
+      uses: actions/cache@v4
+      with:
+        path: ~/.nuget/packages
+        key: ${{ runner.os }}-nuget-${{ hashFiles('src/**/*.csproj', 'src/**/packages.config') }}
+        restore-keys: |
+          ${{ runner.os }}-nuget-
+
+    # Workaround an issue when building on windows-2022. Error was
+    #       D8 : OpenJDK 64-Bit Server VM warning : INFO: os::commit_memory(0x00000000ae400000, 330301440, 0) failed; error='The paging file is too small for this operation to complete' (DOS error/errno=1455) [D:\a\keepass2android\keepass2android\src\keepass2android\keepass2android-app.csproj]
+    #       C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Xamarin\Android\Xamarin.Android.D8.targets(81,5): error MSB6006: "java.exe" exited with code 1. [D:\a\keepass2android\keepass2android\src\keepass2android\keepass2android-app.csproj]
+    - name: Configure Pagefile
+      uses: al-cheb/configure-pagefile-action@a3b6ebd6b634da88790d9c58d4b37a7f4a7b8708 # v1.4
+      with:
+        minimum-size: 8GB
+
+    - name: Add msbuild/dotnet to PATH
+      uses: microsoft/setup-msbuild@v2
+      # If we want to also have nmake, use this instead
+      #uses: ilammy/msvc-dev-cmd@v1
+
+    - name: Setup .NET SDK
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '9.0.x'
+
+    - name: Switch to JDK-17
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+
+    - name: Display java version
+      run: java -version
+
+    # ------------------------------------------------------------------
+    # Android SDK + NDK (Set NDK to at least 28 to support 16kb page size)
+    # ------------------------------------------------------------------
+    - name: Setup Android SDK & NDK
+      uses: android-actions/setup-android@v3
+      with:
+        packages: |
+          platforms;android-35
+          build-tools;35.0.0
+          ndk;28.2.13676358
+
+    - name: Export NDK environment
+      shell: bash
+      run: |
+        # Find NDK >= 28, that is what the 16kb
+        # page size support needs, so pick the highest installed one and say so if there is none.
+        ndk_base="$ANDROID_SDK_ROOT/ndk"
+        ndk_dir=""
+        if [ -d "$ndk_base" ]; then
+          for name in $(ls -1 "$ndk_base" | sort -V); do
+            major=${name%%.*}
+            case "$major" in ''|*[!0-9]*) continue ;; esac
+            [ "$major" -ge 28 ] && ndk_dir="$ndk_base/$name"
+          done
+        fi
+        if [ -z "$ndk_dir" ]; then
+          echo "No NDK >= 28 found in $ndk_base. Installed NDKs:"
+          ls -1 "$ndk_base" 2>/dev/null || echo "(none)"
+          exit 1
+        fi
+        echo "Using NDK $ndk_dir"
+        echo "ANDROID_NDK_ROOT=$ndk_dir" >> $GITHUB_ENV
+        echo "ANDROID_NDK_HOME=$ndk_dir" >> $GITHUB_ENV
+
+    - name: Verify NDK
+      shell: bash
+      run: |
+        echo "NDK root: $ANDROID_NDK_ROOT"
+        ls "$ANDROID_NDK_ROOT"
+        "$ANDROID_NDK_ROOT/ndk-build.cmd" --version
+
+    # ------------------------------------------------------------------
+    # Native / Java build
+    # ------------------------------------------------------------------
+    - name: Build native dependencies
+      shell: cmd
+      run: |
+        make native
+
+    - name: Build java dependencies
+      shell: cmd
+      run: |
+        make java
+
+    - name: Update dotnet workloads
+      run: |
+        dotnet workload update
+        cd src/keepass2android-app
+        dotnet workload restore
+        cd ../..
+
+    - name: Select the manifest
+      run: make manifestlink Flavor=Net
+
+    - name: Install NuGet dependencies
+      run: make nuget Flavor=Net
+
+    - name: Build APK
+      shell: bash
+      env:
+        MyAndroidSigningStorePass: ${{ secrets.KEY_STORE_PASSWORD }}
+        MyAndroidSigningKeyPass: ${{ secrets.KEY_PASSWORD }}
+      run: |
+        dotnet publish src/keepass2android-app/keepass2android-app.csproj -t:SignAndroidPackage -m \
+          -p:AndroidSdkDirectory="$ANDROID_SDK_ROOT" -p:Configuration=Release -p:Flavor=Net -p:DonationMode=Web \
+          -p:Platform=AnyCPU -p:RuntimeIdentifier=android-arm64 \
+          -p:AndroidKeyStore=True -p:AndroidSigningKeyStore="$GITHUB_WORKSPACE\\kp2a.keystore" -p:AndroidSigningKeyAlias=kp2a \
+          -p:AndroidSigningStorePass=env:MyAndroidSigningStorePass -p:AndroidSigningKeyPass=env:MyAndroidSigningKeyPass
+
+    - name: Verify and rename APK
+      shell: bash
+      run: |
+        apk=$(ls src/keepass2android-app/bin/Release/net9.0-android/android-arm64/publish/*-Signed.apk)
+        "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner.bat" verify --print-certs "$apk"
+        "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt2.exe" dump badging "$apk" | grep -E "^package|^application-label:|native-code"
+        mv "$apk" "kp2a-syncfix-$VERSION-arm64.apk"
+
+    - name: Publish release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release create "v$VERSION" "kp2a-syncfix-$VERSION-arm64.apk" --repo "$GITHUB_REPOSITORY" \
+          --target "$GITHUB_SHA" --title "KP2A SyncFix $VERSION" --latest \
+          --notes "Unofficial test build of Keepass2Android (arm64) with a fix for PhilippC/keepass2android issue 3331. Installs next to the official app."
