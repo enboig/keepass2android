@@ -173,10 +173,13 @@ namespace keepass2android.Io
   public class AndroidContentStorage : IFileStorage
   {
     private readonly Context _ctx;
+    private readonly Func<string> _getAccessRevokedMessage;
 
-    public AndroidContentStorage(Context ctx)
+    /** getAccessRevokedMessage returns the (localized) message for DocumentAccessRevokedExceptions */
+    public AndroidContentStorage(Context ctx, Func<string> getAccessRevokedMessage)
     {
       _ctx = ctx;
+      _getAccessRevokedMessage = getAccessRevokedMessage;
     }
 
     public IEnumerable<string> SupportedProtocols
@@ -220,7 +223,7 @@ namespace keepass2android.Io
           Stream recoveredStream = TryOpenResolvedThroughTree(uri);
           if (recoveredStream != null)
             return recoveredStream;
-          throw new DocumentAccessRevokedException(e.Message, e);
+          throw new DocumentAccessRevokedException(_getAccessRevokedMessage(), e);
         }
         throw;
       }
@@ -244,7 +247,7 @@ namespace keepass2android.Io
 
     public IWriteTransaction OpenWriteTransaction(IOConnectionInfo ioc, bool useFileTransaction)
     {
-      return new AndroidContentWriteTransaction(ioc.Path, _ctx);
+      return new AndroidContentWriteTransaction(ioc.Path, _ctx, _getAccessRevokedMessage);
     }
 
     public string GetFilenameWithoutPathAndExt(IOConnectionInfo ioc)
@@ -480,12 +483,14 @@ namespace keepass2android.Io
   {
     private readonly string _path;
     private readonly Context _ctx;
+    private readonly Func<string> _getAccessRevokedMessage;
     private MemoryStream _memoryStream;
 
-    public AndroidContentWriteTransaction(string path, Context ctx)
+    public AndroidContentWriteTransaction(string path, Context ctx, Func<string> getAccessRevokedMessage)
     {
       _path = path;
       _ctx = ctx;
+      _getAccessRevokedMessage = getAccessRevokedMessage;
     }
 
     public void Dispose()
@@ -515,14 +520,14 @@ namespace keepass2android.Io
         //app replaced the file. Try to resolve through a tree permission:
         Android.Net.Uri treeResolvedUri = TreeDocumentAccess.TryResolveThroughTree(_ctx.ContentResolver, uri);
         if (treeResolvedUri == null)
-          throw new DocumentAccessRevokedException(e.Message, e);
+          throw new DocumentAccessRevokedException(_getAccessRevokedMessage(), e);
         try
         {
           WriteTo(treeResolvedUri);
         }
         catch (Exception treeException) when (TreeDocumentAccess.IsAccessFailure(treeException))
         {
-          throw new DocumentAccessRevokedException(treeException.Message, treeException);
+          throw new DocumentAccessRevokedException(_getAccessRevokedMessage(), treeException);
         }
       }
     }
